@@ -316,35 +316,21 @@ const BASE_TOWNS = ["Canaan","North Canaan","East Canaan"];
 // Route-based fee calculator.
 // Rules: same town = that town's fee. Base pickup = drop-off town's fee.
 // Outside town -> different town (dual trip) = higher town's fee + half the lower town's fee.
-async function calcRouteFee(pickupAddress, dropoffAddress) {
-  const res = await fetch(
-    "https://lbvbvxbrebornbluvywj.functions.supabase.co/get-distance",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ origin: pickupAddress, destination: dropoffAddress }),
-    }
-  );
-
-  if (!res.ok) return null;
-
-  const data = await res.json();
-  if (data.error || typeof data.miles !== "number") return null;
-
-  const miles = data.miles;
-
-  let fee;
-  if (miles <= 3) {
-    fee = 8;
-  } else if (miles <= 10) {
-    fee = 8 + (miles - 3) * 1.5;
-  } else {
-    fee = 8 + 7 * 1.5 + (miles - 10) * 1.25;
-  }
-
-  return { miles, fee: Math.round(fee * 100) / 100 };
+function calcRouteFee(pickupTown, dropoffTown) {
+  const p = DELIVERY_TOWNS.find(t=>t.town===pickupTown);
+  const d = DELIVERY_TOWNS.find(t=>t.town===dropoffTown);
+  if (!d) return null;
+  // If pickup unknown, just use drop-off fee (safe fallback)
+  if (!p) return d.fee;
+  // Same town
+  if (pickupTown === dropoffTown) return d.fee;
+  // Pickup is base (Canaan cluster) -> single trip, drop-off fee only
+  if (BASE_TOWNS.includes(pickupTown)) return d.fee;
+  // Dual trip: higher fee + half the lower fee
+  const hi = Math.max(p.fee, d.fee);
+  const lo = Math.min(p.fee, d.fee);
+  return hi + Math.round(lo/2);
 }
-
 // Stripe payment link per fee amount (used on the tracking/payment page).
 const STRIPE_FEE_LINKS = {
   8: "https://buy.stripe.com/3cI5kC81Z4IDeEe4Vgd3i00",
@@ -1714,9 +1700,23 @@ function RestaurantPortal({ restaurant, slug }) {
   const [form, setForm] = useState({ restaurantName: restaurant.name || "", restaurantAddress: restaurant.address || "", customerName:"",customerPhone:"",dropoffAddress:"",orderDetails:"",notes:"",deliveryFee:restaurant.defaultFee });
   const [dropTown, setDropTown] = useState(null); // drop-off town object for route pricing
   const dropTownSelected = dropTown && dropTown !== "__other__";
-  // Restaurant's own town is locked from its address. Route fee = restaurant town -> drop-off town.
-  const routeFee = (restaurant.town && dropTownSelected) ? calcRouteFee(restaurant.town, dropTown.town)
-                   : (dropTownSelected ? dropTown.fee : (parseFloat(restaurant.defaultFee)||8));
+  // Restaurant's own town is locked from its address. Route fee = restaurant address -> drop-off address.
+  const [routeFee, setRouteFee] = useState(parseFloat(restaurant.defaultFee)||8);
+  const [routeFeeLoading, setRouteFeeLoading] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    if (!dropTownSelected) { setRouteFee(parseFloat(restaurant.defaultFee)||8); return; }
+    const originAddr = form.restaurantAddress || restaurant.address;
+    const destAddr = dropTown.town.includes(",") ? dropTown.town : (dropTown.town + ", " + dropTown.state);
+    if (!originAddr) { setRouteFee(dropTown.fee); return; }
+    setRouteFeeLoading(true);
+    calcRouteFee(originAddr, destAddr).then(result => {
+      if (cancelled) return;
+      setRouteFee(result && typeof result.fee === "number" ? result.fee : dropTown.fee);
+    }).catch(() => { if (!cancelled) setRouteFee(dropTown.fee); })
+      .finally(() => { if (!cancelled) setRouteFeeLoading(false); });
+    return () => { cancelled = true; };
+  }, [dropTownSelected, dropTown, form.restaurantAddress]);
   const [submitted, setSubmitted] = useState(false);
   const [loading, setLoading] = useState(false);
   const [orderId, setOrderId] = useState(null);
@@ -1860,12 +1860,12 @@ function RestaurantPortal({ restaurant, slug }) {
           {dropTownSelected && (
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",background:cream,border:"1px solid "+border,borderRadius:8,padding:"12px 14px"}}>
               <div><p style={{fontWeight:700,fontSize:14}}>Delivery Fee</p><p style={{fontSize:12,color:muted}}>{(restaurant.town||"Pickup")+" → "+dropTown.town}</p></div>
-              <p style={{fontSize:20,fontWeight:900,color:rust}}>${routeFee.toFixed(2)}</p>
+              <p style={{fontSize:20,fontWeight:900,color:rust}}>{routeFeeLoading ? "..." : "$"+routeFee.toFixed(2)}</p>
             </div>
           )}
           <div style={{borderTop:"1px solid #DDD5C8",paddingTop:16,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
             <span style={{fontSize:12,color:muted}}>Pickup: <strong>{form.restaurantName || restaurant.name || "Your Restaurant"}</strong></span>
-            <button onClick={submit} disabled={loading||!available||!dropTownSelected||!form.customerName||!form.customerPhone||!form.dropoffAddress||(isGeneral&&!form.restaurantName)} style={{background:(loading||!available||!dropTownSelected||!form.customerName||!form.customerPhone||!form.dropoffAddress)?"#ccc":rust,color:"white",border:"none",padding:"11px 22px",fontSize:13,borderRadius:6,cursor:"pointer",fontWeight:600}}>{!available ? "Offline" : !dropTownSelected ? "Tap Delivery Town" : loading ? "Sending..." : "Request Delivery →"}</button>
+            <button onClick={submit} disabled={loading||routeFeeLoading||!available||!dropTownSelected||!form.customerName||!form.customerPhone||!form.dropoffAddress||(isGeneral&&!form.restaurantName)} style={{background:(loading||routeFeeLoading||!available||!dropTownSelected||!form.customerName||!form.customerPhone||!form.dropoffAddress)?"#ccc":rust,color:"white",border:"none",padding:"11px 22px",fontSize:13,borderRadius:6,cursor:"pointer",fontWeight:600}}>{!available ? "Offline" : !dropTownSelected ? "Tap Delivery Town" : routeFeeLoading ? "Calculating..." : loading ? "Sending..." : "Request Delivery →"}</button>
           </div>
         </div>
         <div style={{marginTop:32}}>
@@ -1938,16 +1938,34 @@ function CustomerRequest({ navigate }) {
   const isOutOfArea = dropoffTown === "__other__";
   const townSelected = dropoffTown && dropoffTown !== "__other__";
   const pickupTownSelected = pickupTown && pickupTown !== "__other__";
-  // Route-based fee: needs both pickup and drop-off town. Falls back to drop-off fee if pickup not chosen.
-  const deliveryFee = (townSelected && pickupTownSelected) ? calcRouteFee(pickupTown.town, dropoffTown.town) : (townSelected ? dropoffTown.fee : 8);
+  // Route-based fee: needs both pickup and drop-off addresses. Falls back to drop-off town fee if addresses incomplete.
+  const [deliveryFee, setDeliveryFee] = useState(8);
+  const [deliveryFeeLoading, setDeliveryFeeLoading] = useState(false);
   // An address is considered complete if it has a street number (a digit) and is reasonably long.
   const addressComplete = (addr) => { const a=(addr||"").trim(); return a.length>=6 && /\d/.test(a); };
   const pickupOk = addressComplete(form.pickupAddress);
   const dropoffOk = addressComplete(form.dropoffAddress);
+  useEffect(() => {
+    let cancelled = false;
+    if (!townSelected) { setDeliveryFee(8); return; }
+    if (!pickupTownSelected || !pickupOk || !dropoffOk) { setDeliveryFee(dropoffTown.fee); return; }
+    const dropTownLabel = dropoffTown.town.includes(",") ? dropoffTown.town : (dropoffTown.town + ", " + dropoffTown.state);
+    const pickTownLabel = pickupTown.town.includes(",") ? pickupTown.town : (pickupTown.town + ", " + pickupTown.state);
+    const fullDropoff = form.dropoffAddress.includes(pickTownLabel)||form.dropoffAddress.includes(dropTownLabel) ? form.dropoffAddress : form.dropoffAddress + ", " + dropTownLabel;
+    const fullPickup = form.pickupAddress.includes(pickTownLabel) ? form.pickupAddress : form.pickupAddress + ", " + pickTownLabel;
+    setDeliveryFeeLoading(true);
+    calcRouteFee(fullPickup, fullDropoff).then(result => {
+      if (cancelled) return;
+      setDeliveryFee(result && typeof result.fee === "number" ? result.fee : dropoffTown.fee);
+    }).catch(() => { if (!cancelled) setDeliveryFee(dropoffTown.fee); })
+      .finally(() => { if (!cancelled) setDeliveryFeeLoading(false); });
+    return () => { cancelled = true; };
+  }, [townSelected, pickupTownSelected, dropoffTown, pickupTown, form.pickupAddress, form.dropoffAddress, pickupOk, dropoffOk]);
   const submit = async () => {
     if (!form.customerName || !form.customerPhone || !form.pickupAddress || !form.dropoffAddress) return;
     if (!townSelected || !pickupTownSelected) return;
     if (!pickupOk || !dropoffOk) return;
+    if (deliveryFeeLoading) return;
     setLoading(true);
     try {
       const pickupDisplayName = form.pickupName==="__other__" ? (form.pickupNameOther||"Customer Request") : (form.pickupName||"Customer Request");
@@ -1956,7 +1974,7 @@ function CustomerRequest({ navigate }) {
       const pickTownLabel = pickupTown.town.includes(",") ? pickupTown.town : (pickupTown.town + ", " + pickupTown.state);
       const fullDropoff = form.dropoffAddress.includes(pickTownLabel)||form.dropoffAddress.includes(dropTownLabel) ? form.dropoffAddress : form.dropoffAddress + ", " + dropTownLabel;
       const fullPickup = form.pickupAddress.includes(pickTownLabel) ? form.pickupAddress : form.pickupAddress + ", " + pickTownLabel;
-      const routeFee = calcRouteFee(pickupTown.town, dropoffTown.town);
+      const routeFee = deliveryFee;
       const order = { restaurant_name: pickupDisplayName, restaurant_address: fullPickup, customer_name: form.customerName, customer_phone: form.customerPhone, dropoff_address: fullDropoff, order_details: form.orderDetails, notes: form.notes, delivery_fee: routeFee, status: "pending", created_at: new Date().toISOString() };
       const [created] = await sb.createOrder(order);
       setOrderId(created.id);
@@ -2083,7 +2101,7 @@ function CustomerRequest({ navigate }) {
           <div style={{borderTop:"1px solid #DDD5C8",paddingTop:16}}>
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
               <div><p style={{fontWeight:700,fontSize:15}}>{"Delivery Fee"}</p><p style={{fontSize:12,color:muted}}>{(townSelected&&pickupTownSelected) ? pickupTown.town+" → "+dropoffTown.town : "Tap Your Town for Delivery"}</p></div>
-              <p style={{fontSize:22,fontWeight:900,color:rust}}>{(townSelected&&pickupTownSelected) ? "$"+deliveryFee.toFixed(2) : "—"}</p>
+              <p style={{fontSize:22,fontWeight:900,color:rust}}>{(townSelected&&pickupTownSelected) ? (deliveryFeeLoading ? "..." : "$"+deliveryFee.toFixed(2)) : "—"}</p>
             </div>
             <div style={{background:cream,border:"1px solid "+border,borderRadius:8,padding:"12px 14px",marginBottom:14}}>
               <div style={{fontSize:11,fontWeight:800,color:muted,textTransform:"uppercase",letterSpacing:".05em",marginBottom:8}}>{"Optional"}</div>
@@ -2092,7 +2110,7 @@ function CustomerRequest({ navigate }) {
                 <span style={{fontSize:12,color:ink,lineHeight:1.5}}>{"(Optional) I agree to receive recurring delivery-related text messages (order alerts, status, and tracking updates) from DELIVERme at the number provided. Message frequency varies. Message and data rates may apply. Reply STOP to unsubscribe, HELP for help. Consent is not a condition of purchase — you can still request a delivery without checking this box."} {"See our"} <span style={{color:rust,fontWeight:700,textDecoration:"underline"}} onClick={(e)=>{e.preventDefault();navigate("privacy");}}>{"Privacy Policy"}</span> {"and"} <span style={{color:rust,fontWeight:700,textDecoration:"underline"}} onClick={(e)=>{e.preventDefault();navigate("terms");}}>{"Terms"}</span>.</span>
               </label>
             </div>
-            <button onClick={submit} disabled={loading||!available||!townSelected||!pickupTownSelected||!form.customerName||!form.customerPhone||!pickupOk||!dropoffOk} style={{width:"100%",background:(!available||!townSelected||!pickupTownSelected||!form.customerName||!form.customerPhone||!pickupOk||!dropoffOk)?"#ccc":rust,color:"white",border:"none",padding:"14px",fontSize:15,borderRadius:6,cursor:"pointer",fontWeight:700}}>{!available ? "Currently Offline" : isOutOfArea ? "Outside Service Area" : !form.customerName||!form.customerPhone ? "Enter Your Name & Phone" : !pickupOk ? "Enter Full Pickup Address" : !dropoffOk ? "Enter Full Drop-off Address" : !pickupTownSelected ? "Tap Pickup Town" : !townSelected ? "Tap Drop-off Town" : loading ? "Sending..." : "Request Delivery 🚗"}</button>
+            <button onClick={submit} disabled={loading||deliveryFeeLoading||!available||!townSelected||!pickupTownSelected||!form.customerName||!form.customerPhone||!pickupOk||!dropoffOk} style={{width:"100%",background:(!available||!townSelected||!pickupTownSelected||!form.customerName||!form.customerPhone||!pickupOk||!dropoffOk)?"#ccc":rust,color:"white",border:"none",padding:"14px",fontSize:15,borderRadius:6,cursor:"pointer",fontWeight:700}}>{!available ? "Currently Offline" : isOutOfArea ? "Outside Service Area" : !form.customerName||!form.customerPhone ? "Enter Your Name & Phone" : !pickupOk ? "Enter Full Pickup Address" : !dropoffOk ? "Enter Full Drop-off Address" : !pickupTownSelected ? "Tap Pickup Town" : !townSelected ? "Tap Drop-off Town" : deliveryFeeLoading ? "Calculating..." : loading ? "Sending..." : "Request Delivery 🚗"}</button>
           </div>
         </div>
       </main>
