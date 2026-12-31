@@ -313,23 +313,36 @@ const DELIVERY_TOWNS = [
 ];
 // Canaan and its immediate cluster count as "base" — a pickup from base is a single trip.
 const BASE_TOWNS = ["Canaan","North Canaan","East Canaan"];
-// Route-based fee calculator.
-// Rules: same town = that town's fee. Base pickup = drop-off town's fee.
-// Outside town -> different town (dual trip) = higher town's fee + half the lower town's fee.
-function calcRouteFee(pickupTown, dropoffTown) {
-  const p = DELIVERY_TOWNS.find(t=>t.town===pickupTown);
-  const d = DELIVERY_TOWNS.find(t=>t.town===dropoffTown);
-  if (!d) return null;
-  // If pickup unknown, just use drop-off fee (safe fallback)
-  if (!p) return d.fee;
-  // Same town
-  if (pickupTown === dropoffTown) return d.fee;
-  // Pickup is base (Canaan cluster) -> single trip, drop-off fee only
-  if (BASE_TOWNS.includes(pickupTown)) return d.fee;
-  // Dual trip: higher fee + half the lower fee
-  const hi = Math.max(p.fee, d.fee);
-  const lo = Math.min(p.fee, d.fee);
-  return hi + Math.round(lo/2);
+// Mileage-based fee calculator. Calls the get-distance Edge Function (Google Routes API)
+// to get real driving miles between two addresses, then applies the tiered formula:
+// $8 flat for the first 3 miles, $1.50/mile for miles 3-10, $1.25/mile after mile 10.
+async function calcRouteFee(pickupAddress, dropoffAddress) {
+  const res = await fetch(
+    "https://lbvbvxbrebornbluvywj.functions.supabase.co/get-distance",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ origin: pickupAddress, destination: dropoffAddress }),
+    }
+  );
+
+  if (!res.ok) return null;
+
+  const data = await res.json();
+  if (data.error || typeof data.miles !== "number") return null;
+
+  const miles = data.miles;
+
+  let fee;
+  if (miles <= 3) {
+    fee = 8;
+  } else if (miles <= 10) {
+    fee = 8 + (miles - 3) * 1.5;
+  } else {
+    fee = 8 + 7 * 1.5 + (miles - 10) * 1.25;
+  }
+
+  return { miles, fee: Math.round(fee * 100) / 100 };
 }
 // Stripe payment link per fee amount (used on the tracking/payment page).
 const STRIPE_FEE_LINKS = {
@@ -384,8 +397,7 @@ function App() {
     return () => window.removeEventListener("hashchange", handler);
   }, []);
   const navigate = (hash) => { window.location.hash = hash; };
-  if (route.view === "restaurant") {
-    const restaurant = RESTAURANTS[route.slug];
+      const restaurant = RESTAURANTS[route.slug];
     if (!restaurant) return <NotFound/>;
     return <RestaurantPortal restaurant={restaurant} slug={route.slug}/>;
   }
@@ -785,7 +797,7 @@ function DriverPortal({ navigate, preAuthedDriver }) {
         {tab==="earnings" && (
           <div>
             <div style={{background:"white",border:"1px solid "+border,borderRadius:10,padding:20,textAlign:"center",marginBottom:14}}>
-              <div style={{fontSize:13,color:muted,marginBottom:4}}>{"Your Earnings"} ({myCompleted.length} {"deliveries"})</div>
+                            <div style={{fontSize:13,color:muted,marginBottom:4}}>{"Your Earnings"} ({myCompleted.length} {"deliveries"})</div>
               <div style={{fontSize:34,fontWeight:900,color:"#1F8A4C"}}>${myEarnings.toFixed(2)}</div>
               <div style={{fontSize:12,color:muted,marginTop:4}}>{"You keep 78%"} · ${myGross.toFixed(2)} {"total fees collected"}</div>
             </div>
@@ -1185,7 +1197,7 @@ function DriversPanel() {
   const load = async () => {
     try {
       const [d, o] = await Promise.all([sb.getDrivers(), sb.getOrders()]);
-      setDrivers(d); setOrders(o);
+            setDrivers(d); setOrders(o);
     } catch(e){} finally { setLoading(false); }
   };
   useEffect(()=>{ load(); },[]);
@@ -1585,7 +1597,7 @@ function LegalPage({ navigate, kind }) {
             <p style={p}>DELIVERme provides delivery services on a reasonable-effort basis. We are not liable for delays, merchant errors, or circumstances beyond our reasonable control. Our total liability for any claim is limited to the delivery fee paid for the affected order.</p>
 
             <h2 style={sh}>Changes</h2>
-            <p style={p}>We may update these Terms from time to time. Continued use of DELIVERme after changes means you accept the updated Terms.</p>
+                        <p style={p}>We may update these Terms from time to time. Continued use of DELIVERme after changes means you accept the updated Terms.</p>
 
             <h2 style={sh}>Contact</h2>
             <p style={p}>Questions? Reach us at support@deliverme-app.com.</p>
@@ -1985,7 +1997,7 @@ function CustomerRequest({ navigate }) {
         customerName: form.customerName
       });
       setSubmitted(true);
-    } catch(e) { alert("Error submitting. Please try again."); }
+          } catch(e) { alert("Error submitting. Please try again."); }
     finally { setLoading(false); }
   };
   if (submitted) return (
